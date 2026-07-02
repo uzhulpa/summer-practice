@@ -1,5 +1,9 @@
 import express from "express";
 import cors from "cors";
+import { readFileSync } from "fs";
+import path from "path";
+import swaggerUi from "swagger-ui-express";
+import { parse as parseYaml } from "yaml";
 import { appConfig } from "@/appConfig.js";
 import { errorHandler } from "./middleware/error.handler.js";
 import apiRouter from "./routes/index.js";
@@ -18,6 +22,18 @@ app.use(
 );
 
 app.use(express.json());
+
+// Интерактивная документация API (Swagger UI) на /api/docs.
+// Спека лежит в openapi.yaml в корне сервиса (cwd: server/ в dev, /app в Docker).
+try {
+  const openApiDocument = parseYaml(
+    readFileSync(path.resolve(process.cwd(), "openapi.yaml"), "utf-8"),
+  );
+  app.use("/api/docs", swaggerUi.serve, swaggerUi.setup(openApiDocument));
+  console.log("Swagger UI доступен на /api/docs");
+} catch (error) {
+  console.warn("Не удалось загрузить openapi.yaml, Swagger UI отключён:", error);
+}
 
 app.use('/api', apiRouter);
 
