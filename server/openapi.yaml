@@ -1,0 +1,713 @@
+openapi: 3.0.3
+info:
+  title: Онлайн-библиотека — API
+  version: 1.0.0
+  description: >
+    REST API сервиса «Онлайн-библиотека». Поиск книг через Open Library,
+    комментарии, лайки (с real-time обновлением через Socket.IO), список чтения,
+    личный кабинет и регистрация с подтверждением e-mail.
+
+
+    Все ответы имеют единый конверт `{ success, message, data? }`.
+    Защищённые маршруты требуют заголовок `Authorization: Bearer <token>`.
+servers:
+  - url: http://localhost:8080/api
+    description: Локальный сервер (Docker / dev)
+
+tags:
+  - name: Auth
+    description: Регистрация, вход, подтверждение e-mail, восстановление пароля
+  - name: Books
+    description: Поиск книг, детали, комментарии к книге, лайки
+  - name: Comments
+    description: Редактирование и удаление собственных комментариев
+  - name: Reading list
+    description: Список чтения пользователя
+  - name: Me
+    description: Личный кабинет (профиль, лайки, комментарии, поиск по своим книгам)
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    ApiError:
+      type: object
+      properties:
+        success: { type: boolean, example: false }
+        message: { type: string, example: "Ошибка запроса" }
+        description:
+          description: Детали (например, массив issues от Zod при 400)
+          nullable: true
+    ReadingListStatus:
+      type: string
+      enum: ["Хочу прочитать", "Читаю сейчас", "Прочитано"]
+    Pagination:
+      type: object
+      properties:
+        page: { type: integer, example: 1 }
+        limit: { type: integer, example: 4 }
+        total: { type: integer, example: 12 }
+        totalPages: { type: integer, example: 3 }
+    AuthUser:
+      type: object
+      properties:
+        id: { type: integer, example: 1 }
+        username: { type: string, example: "john_doe" }
+    SearchBook:
+      type: object
+      properties:
+        olid: { type: string, nullable: true, example: "OL45883W" }
+        title: { type: string, example: "The Great Gatsby" }
+        author: { type: string, example: "F. Scott Fitzgerald" }
+        cover_edition_key: { type: string, nullable: true }
+        cover_url: { type: string, nullable: true }
+        likes_count: { type: integer, example: 3 }
+        is_liked: { type: boolean, example: false }
+    BookDetails:
+      type: object
+      properties:
+        olid: { type: string, example: "OL45883W" }
+        title: { type: string }
+        description: { type: string }
+        covers:
+          type: array
+          items: { type: integer }
+        cover_url: { type: string, nullable: true }
+        likes_count: { type: integer }
+        comments_count: { type: integer }
+        is_liked: { type: boolean }
+    Comment:
+      type: object
+      properties:
+        id: { type: integer, example: 12 }
+        text: { type: string, example: "Отличная книга!" }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time, nullable: true }
+        user:
+          type: object
+          nullable: true
+          properties:
+            id: { type: integer, nullable: true }
+            username: { type: string, nullable: true }
+    ReadingListItem:
+      type: object
+      properties:
+        id: { type: integer, example: 7 }
+        book_olid: { type: string, example: "OL45883W" }
+        status: { $ref: "#/components/schemas/ReadingListStatus" }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time, nullable: true }
+        title: { type: string }
+        cover: { type: string, nullable: true }
+
+  responses:
+    Unauthorized:
+      description: Токен не передан или невалиден
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ApiError" }
+          example: { success: false, message: "Unauthorized" }
+    ValidationError:
+      description: Ошибка валидации тела/параметров (Zod)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ApiError" }
+          example:
+            success: false
+            message: "Ошибка валидации"
+            description: []
+
+paths:
+  # ---------------------------------------------------------------- AUTH
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Запрос регистрации (отправка кода на e-mail)
+      description: >
+        Аккаунт ещё не создаётся: данные кладутся во временное хранилище (Redis),
+        а на e-mail отправляется 6-значный код. Создание аккаунта — в
+        `/auth/verify-email`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, email, password]
+              properties:
+                username: { type: string, minLength: 3, maxLength: 50 }
+                email: { type: string, format: email }
+                password:
+                  type: string
+                  description: "≥6 символов, строчная+заглавная буквы, цифра и спецсимвол (@$!%*?&)"
+      responses:
+        "202":
+          description: Код отправлен
+          content:
+            application/json:
+              example:
+                success: true
+                message: "Код подтверждения отправлен на email"
+                data: { email: "user@example.com" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "409":
+          description: Логин или e-mail уже заняты
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+
+  /auth/verify-email:
+    post:
+      tags: [Auth]
+      summary: Подтверждение e-mail и создание аккаунта
+      description: Проверяет код, создаёт пользователя и сразу возвращает JWT.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, code]
+              properties:
+                email: { type: string, format: email }
+                code: { type: integer, example: 123456, description: "6-значный код" }
+      responses:
+        "201":
+          description: Аккаунт создан, выдан токен
+          content:
+            application/json:
+              example:
+                success: true
+                message: "Email подтверждён, аккаунт создан"
+                data:
+                  user: { id: 1, username: "john_doe", email: "user@example.com" }
+                  token: "eyJhbGciOiJIUzI1NiI..."
+        "400":
+          description: Неверный или истёкший код
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+
+  /auth/resend-verification:
+    post:
+      tags: [Auth]
+      summary: Повторная отправка кода подтверждения
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        "200": { description: Код отправлен повторно }
+        "400":
+          description: Регистрация не найдена / код истёк
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+
+  /auth/forgot-password:
+    post:
+      tags: [Auth]
+      summary: Запрос кода восстановления пароля
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        "200": { description: Код восстановления отправлен }
+        "404":
+          description: Пользователь с таким e-mail не найден
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+
+  /auth/reset-password:
+    post:
+      tags: [Auth]
+      summary: Сброс пароля по коду
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, code, password]
+              properties:
+                email: { type: string, format: email }
+                code: { type: integer, example: 123456 }
+                password: { type: string, description: "Те же правила сложности, что при регистрации" }
+      responses:
+        "200": { description: Пароль изменён }
+        "400":
+          description: Неверный код / новый пароль совпадает с текущим
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Вход и выдача JWT
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string, minLength: 3 }
+                password: { type: string }
+      responses:
+        "200":
+          description: Успешный вход
+          content:
+            application/json:
+              example:
+                success: true
+                message: "Успешный вход"
+                data:
+                  user: { id: 1, username: "john_doe" }
+                  token: "eyJhbGciOiJIUzI1NiI..."
+        "401":
+          description: Неверные учётные данные / e-mail не подтверждён
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+
+  # ---------------------------------------------------------------- BOOKS
+  /books:
+    get:
+      tags: [Books]
+      summary: Поиск книг (Open Library)
+      description: >
+        Публичный маршрут с опциональной авторизацией: при передаче токена в
+        ответе проставляется `is_liked` для текущего пользователя. `likes_count`
+        считается по локальной БД.
+      security:
+        - {}
+        - bearerAuth: []
+      parameters:
+        - { name: q, in: query, schema: { type: string }, description: "Общий поиск" }
+        - { name: title, in: query, schema: { type: string }, description: "Поиск по названию" }
+        - { name: author, in: query, schema: { type: string }, description: "Поиск по автору" }
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+      responses:
+        "200":
+          description: Найденные книги
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  message: { type: string }
+                  data:
+                    type: object
+                    properties:
+                      books:
+                        type: array
+                        items: { $ref: "#/components/schemas/SearchBook" }
+                      total_results: { type: integer }
+                      page: { type: integer }
+        "400": { $ref: "#/components/responses/ValidationError" }
+
+  /books/{olid}:
+    get:
+      tags: [Books]
+      summary: Детали книги
+      security:
+        - {}
+        - bearerAuth: []
+      parameters:
+        - { name: olid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Детали книги
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  message: { type: string }
+                  data: { $ref: "#/components/schemas/BookDetails" }
+        "404":
+          description: Книга не найдена в Open Library
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+
+  /books/{olid}/comments:
+    get:
+      tags: [Books]
+      summary: Комментарии к книге (с пагинацией)
+      parameters:
+        - { name: olid, in: path, required: true, schema: { type: string } }
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+      responses:
+        "200":
+          description: Список комментариев
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  message: { type: string }
+                  data:
+                    type: object
+                    properties:
+                      comments:
+                        type: array
+                        items: { $ref: "#/components/schemas/Comment" }
+                      total_results: { type: integer }
+                      limit: { type: integer }
+                      page: { type: integer }
+    post:
+      tags: [Books]
+      summary: Добавить комментарий к книге
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: olid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        "201":
+          description: Комментарий создан
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  message: { type: string }
+                  data: { $ref: "#/components/schemas/Comment" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /books/{olid}/like:
+    post:
+      tags: [Books]
+      summary: Переключить лайк книги
+      description: Ставит/снимает лайк. Событие транслируется по Socket.IO в комнату `book:{olid}`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: olid, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Новое состояние лайка
+          content:
+            application/json:
+              example:
+                success: true
+                message: "Статус лайка изменен"
+                data: { is_liked: true, likes_count: 4 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  # ---------------------------------------------------------------- COMMENTS
+  /comments/{id}:
+    put:
+      tags: [Comments]
+      summary: Редактировать свой комментарий
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        "200":
+          description: Комментарий обновлён
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  message: { type: string }
+                  data: { $ref: "#/components/schemas/Comment" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: Пользователь не является автором комментария
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+        "404":
+          description: Комментарий не найден
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+    delete:
+      tags: [Comments]
+      summary: Удалить свой комментарий
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        "204": { description: Удалено }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: Не автор комментария
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+        "404":
+          description: Комментарий не найден
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+
+  # ---------------------------------------------------------------- READING LIST
+  /reading-list:
+    get:
+      tags: [Reading list]
+      summary: Список чтения (фильтр по статусу + поиск + пагинация)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/ReadingListStatus" } }
+        - { name: q, in: query, schema: { type: string }, description: "Поиск по названию/автору/olid" }
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: limit, in: query, schema: { type: integer, default: 4 } }
+      responses:
+        "200":
+          description: Записи списка чтения
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  message: { type: string }
+                  data:
+                    type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: "#/components/schemas/ReadingListItem" }
+                      pagination: { $ref: "#/components/schemas/Pagination" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [Reading list]
+      summary: Добавить книгу или обновить её статус (upsert)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [book_olid, status]
+              properties:
+                book_olid: { type: string }
+                status: { $ref: "#/components/schemas/ReadingListStatus" }
+      responses:
+        "200": { description: Статус обновлён }
+        "201": { description: Книга добавлена }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /reading-list/{id}:
+    delete:
+      tags: [Reading list]
+      summary: Удалить книгу из списка чтения
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer }, description: "ID записи списка чтения" }
+      responses:
+        "204": { description: Удалено }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { description: Не владелец записи }
+        "404": { description: Запись не найдена }
+
+  # ---------------------------------------------------------------- ME
+  /me:
+    get:
+      tags: [Me]
+      summary: Профиль текущего пользователя
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: Профиль
+          content:
+            application/json:
+              example:
+                success: true
+                message: "Профиль успешно получен"
+                data: { id: 1, username: "john_doe", createdAt: "2026-06-01T08:00:00.000Z" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /me/login:
+    put:
+      tags: [Me]
+      summary: Сменить логин
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [new_username]
+              properties:
+                new_username: { type: string, minLength: 3 }
+      responses:
+        "200": { description: Логин изменён }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { description: Логин занят / совпадает с текущим }
+
+  /me/password:
+    put:
+      tags: [Me]
+      summary: Сменить пароль
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_password]
+              properties:
+                current_password: { type: string }
+                new_password: { type: string }
+      responses:
+        "200": { description: Пароль изменён }
+        "400": { description: Новый пароль совпадает с текущим }
+        "401": { description: Не авторизован / неверный текущий пароль }
+
+  /me/books/search:
+    get:
+      tags: [Me]
+      summary: Поиск по своим книгам (лайки / список чтения)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: type, in: query, schema: { type: string, enum: [likes, reading_list, all], default: all } }
+        - { name: q, in: query, schema: { type: string } }
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: limit, in: query, schema: { type: integer, default: 10 } }
+      responses:
+        "200":
+          description: Найденные книги пользователя
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  message: { type: string }
+                  data:
+                    type: object
+                    properties:
+                      books:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            olid: { type: string }
+                            title: { type: string }
+                            author: { type: string }
+                            cover_url: { type: string, nullable: true }
+                            is_liked: { type: boolean }
+                            reading_list_status:
+                              oneOf:
+                                - { $ref: "#/components/schemas/ReadingListStatus" }
+                                - { type: "null" }
+                            likes_count: { type: integer }
+                      pagination: { $ref: "#/components/schemas/Pagination" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /me/likes:
+    get:
+      tags: [Me]
+      summary: Понравившиеся книги (с пагинацией)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: limit, in: query, schema: { type: integer, default: 3 } }
+      responses:
+        "200":
+          description: Список лайков
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  message: { type: string }
+                  data:
+                    type: object
+                    properties:
+                      likes:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id: { type: integer }
+                            book_olid: { type: string }
+                            created_at: { type: string, format: date-time }
+                            title: { type: string }
+                            cover: { type: string, nullable: true }
+                      pagination: { $ref: "#/components/schemas/Pagination" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /me/comments:
+    get:
+      tags: [Me]
+      summary: Комментарии пользователя (с пагинацией)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: limit, in: query, schema: { type: integer, default: 3 } }
+      responses:
+        "200":
+          description: Список комментариев
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  message: { type: string }
+                  data:
+                    type: object
+                    properties:
+                      comments:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id: { type: integer }
+                            text: { type: string }
+                            book_olid: { type: string }
+                            book_title: { type: string }
+                            book_cover: { type: string, nullable: true }
+                            created_at: { type: string, format: date-time }
+                            updated_at: { type: string, format: date-time, nullable: true }
+                      pagination: { $ref: "#/components/schemas/Pagination" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
